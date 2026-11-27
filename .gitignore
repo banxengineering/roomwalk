@@ -1,5 +1,5 @@
-# Private estate data and working files: keep out of the public repo
+# Private estate data: keep out of the public repo
+data/
 *.zip
 *.csv
 HANDOFF.md
-roomwalk-capture.html
