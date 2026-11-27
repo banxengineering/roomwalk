@@ -43,6 +43,7 @@ label{display:block;font-size:14px;font-weight:500;margin-bottom:4px}
 .busy .bar i{display:block;height:100%;background:#8FD0B5;width:0}
 details summary{cursor:pointer;font-weight:500;min-height:44px;display:flex;align-items:center}
 details ul{margin:0;padding-left:20px;font-size:14px;line-height:22px;color:var(--muted)}
+.note{background:var(--soft);color:#14402F;border-radius:8px;padding:12px 16px;font-size:14px;line-height:20px;margin-top:12px}
 .hr{height:1px;background:var(--line);margin:12px 0}
 button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #8FD0B5;outline-offset:2px}
 </style>
@@ -95,10 +96,24 @@ async function makeZip(entries, onProgress) {
 }
 function slug(s) { return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'room'; }
 function pad(n, w) { return String(n).padStart(w, '0'); }
+function encodeWav(f32, rate) {
+  const n = f32.length, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const w = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) { const x = Math.max(-1, Math.min(1, f32[i])); v.setInt16(44 + i * 2, x < 0 ? x * 32768 : x * 32767, true); }
+  return buf;
+}
+function wavToFloat(buf) {
+  const i16 = new Int16Array(buf, 44, Math.floor((buf.byteLength - 44) / 2)); const out = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) out[i] = i16[i] / 32768;
+  return out;
+}
+function stamp(s) { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
 // END PURE
 
 const QUICK = ['Living room', 'Kitchen', 'Dining room', 'Primary bedroom', 'Bedroom', 'Bathroom', 'Basement', 'Garage', 'Attic', 'Office', 'Hallway'];
-const S = { view: 'list', roomId: null, rooms: [], project: 'House', busy: null, error: null, exportFile: null, exportFor: null, confirm: null, settings: { interval: 2, dedupe: true, video: false } };
+const S = { shareMsg: null, view: 'list', roomId: null, rooms: [], project: 'House', busy: null, error: null, exportFile: null, exportFor: null, confirm: null, settings: { interval: 3, dedupe: true, video: false, model: 'Xenova/whisper-tiny.en' } };
 let idb = null, storageOk = false, urls = [], saveTimer = null;
 const mem = new Map();
 
@@ -162,6 +177,19 @@ function seekTo(v, t) {
 function toBlob(canvas, q) { return new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('Could not make a still image.'))), 'image/jpeg', q)); }
 function extOf(file) { const m = /\.([a-z0-9]{2,4})$/i.exec(file.name || ''); return m ? m[1].toLowerCase() : 'mp4'; }
 
+async function extractAudio(file) {
+  if (file.size > 400 * 1048576) throw new Error('This video is too large to read the sound from on a phone.');
+  const AC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!AC) throw new Error('This browser cannot read audio.');
+  const ctx = new AC(1, 16000, 16000);
+  const buf = await file.arrayBuffer();
+  const ab = await new Promise((res, rej) => { const p = ctx.decodeAudioData(buf, res, rej); if (p && p.catch) p.catch(rej); });
+  const n = ab.length, ch = ab.numberOfChannels, out = new Float32Array(n);
+  for (let c = 0; c < ch; c++) { const d = ab.getChannelData(c); for (let i = 0; i < n; i++) out[i] += d[i] / ch; }
+  let peak = 0; for (let i = 0; i < n; i += 7) { const a = Math.abs(out[i]); if (a > peak) peak = a; }
+  return { wav: new Blob([encodeWav(out, ab.sampleRate)], { type: 'audio/wav' }), peak: Math.round(peak * 1000) / 1000 };
+}
+
 async function addClip(file) {
   const room = curRoom(); if (!room || S.busy) return;
   let v = null;
@@ -198,6 +226,15 @@ async function addClip(file) {
       await kvSet('f:' + room.id + ':' + no + ':' + n, blob);
       clip.frames.push({ n, t: Math.round(t * 10) / 10 });
     }
+    try {
+      busy('Pulling out the narration', 0.92);
+      const a = await extractAudio(file);
+      await kvSet('a:' + room.id + ':' + no, a.wav); clip.hasAudio = true; clip.audioSize = a.wav.size; clip.audioPeak = a.peak;
+    } catch (e) {
+      clip.hasAudio = false;
+      if (!S.settings.video) { await kvSet('v:' + room.id + ':' + no, file); clip.hasVideo = true; }
+      S.error = 'Could not pull the sound out of that video (' + (e && e.message ? e.message : 'unknown error') + '). The original video was kept so nothing is lost.';
+    }
     if (S.settings.video) { busy('Saving the original video', 0.95); await kvSet('v:' + room.id + ':' + no, file); clip.hasVideo = true; }
     room.clips.push(clip); await saveRoom(room);
     S.exportFile = null;
@@ -228,16 +265,18 @@ async function addCloseups(files) {
 async function buildExport() {
   const room = curRoom(); if (!room || S.busy) return;
   try {
-    busy('Packing ' + room.name, 0);
+    S.shareMsg = null; busy('Packing ' + room.name, 0);
     const date = new Date().toISOString().slice(0, 10);
-    const entries = []; const manifest = { app: 'Roomwalk capture kit', version: 1, project: S.project, room: room.name, exported: new Date().toISOString(), clips: [], closeups: [] };
+    const entries = []; const manifest = { app: 'Roomwalk capture kit', version: 2, project: S.project, room: room.name, exported: new Date().toISOString(), clips: [], closeups: [] };
     for (const c of room.clips) {
-      const mc = { clip: c.no, source_file: c.name, duration_seconds: c.duration, notes: c.notes, frames: [], video: null };
+      const mc = { clip: c.no, source_file: c.name, duration_seconds: c.duration, notes: c.notes, audio: null, transcript: c.transcript || null, transcript_segments: c.segments || null, frames: [], video: null };
       for (const f of c.frames) {
         const blob = await kvGet('f:' + room.id + ':' + c.no + ':' + f.n); if (!blob) continue;
         const fname = 'frames/c' + c.no + '_f' + pad(f.n + 1, 3) + '_t' + f.t + 's.jpg';
         entries.push({ name: fname, blob }); mc.frames.push({ file: fname, seconds: f.t });
       }
+      if (c.hasAudio) { const ab = await kvGet('a:' + room.id + ':' + c.no); if (ab) { const an = 'audio/clip' + c.no + '.wav'; entries.push({ name: an, blob: ab }); mc.audio = an; } }
+      if (c.transcript) entries.push({ name: 'transcripts/clip' + c.no + '.txt', blob: new Blob([c.transcript], { type: 'text/plain' }) });
       if (c.hasVideo) { const vb = await kvGet('v:' + room.id + ':' + c.no); if (vb) { const vn = 'video/clip' + c.no + '.' + c.ext; entries.push({ name: vn, blob: vb }); mc.video = vn; } }
       manifest.clips.push(mc);
     }
@@ -245,8 +284,8 @@ async function buildExport() {
       const blob = await kvGet('c:' + room.id + ':' + c.n); if (!blob) continue;
       const fname = 'closeups/closeup' + pad(c.n, 2) + '.jpg'; entries.push({ name: fname, blob }); manifest.closeups.push({ file: fname, caption: c.caption });
     }
-    const notes = room.clips.map((c) => 'Clip ' + c.no + ' (' + fmtTime(c.duration) + ')\n' + (c.notes || '(no notes)')).join('\n\n');
-    const readme = 'Roomwalk export for "' + room.name + '".\nroom.json lists every clip. Frame file names give the clip, the frame number and the seconds into the video.\nNotes were typed or dictated after filming and list items in walking order.\nclose-ups/ holds stills of marks, labels and signatures; captions are in room.json.\n';
+    const notes = room.clips.map((c) => 'Clip ' + c.no + ' (' + fmtTime(c.duration) + ')\n' + (c.transcript ? 'TRANSCRIPT\n' + c.transcript + '\n\n' : '') + (c.notes ? 'EXTRA NOTES\n' + c.notes : '(no extra notes)')).join('\n\n');
+    const readme = 'Roomwalk export for "' + room.name + '".\nroom.json lists every clip. Frame file names give the clip, the frame number and the seconds into the video.\naudio/ holds the narration as 16 kHz mono WAV, in step with the stills (same seconds into the clip). transcripts/ holds the text if it was made on the phone.\nExtra notes were typed after filming.\nclose-ups/ holds stills of marks, labels and signatures; captions are in room.json.\n';
     entries.unshift({ name: 'room.json', blob: new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' }) },
       { name: 'notes.txt', blob: new Blob([notes], { type: 'text/plain' }) },
       { name: 'README.txt', blob: new Blob([readme], { type: 'text/plain' }) });
@@ -258,15 +297,83 @@ async function buildExport() {
 }
 async function shareExport() {
   const f = S.exportFile; if (!f) return;
+  const say = (kind, text) => { S.shareMsg = { kind, text }; render(); };
   try {
-    if (navigator.canShare && navigator.canShare({ files: [f] })) await navigator.share({ files: [f], title: f.name });
-    else downloadExport();
-  } catch (e) { if (e && e.name === 'AbortError') return; S.error = 'The share sheet did not open. Use "Save to phone" instead.'; render(); }
+    if (!navigator.share) return say('warn', 'This browser has no share sheet. Tap Save to phone, then in the Drive app tap +, then Upload.');
+    if (navigator.canShare && !navigator.canShare({ files: [f] })) return say('warn', 'This browser will not share a file of this size or type. Tap Save to phone, then in the Drive app tap +, then Upload.');
+    await navigator.share({ files: [f], title: f.name });
+    say('note', 'The share sheet closed. Check Drive in a minute. If the zip is not there, tap Save to phone, then in the Drive app tap +, then Upload.');
+  } catch (e) {
+    if (e && e.name === 'AbortError') return say('note', 'Share cancelled.');
+    say('warn', 'The share sheet failed (' + ((e && e.name) || 'error') + (e && e.message ? ': ' + e.message : '') + '). Tap Save to phone instead.');
+  }
 }
-function downloadExport() {
+async function downloadExport() {
   const f = S.exportFile; if (!f) return;
+  let dl = null;
+  try { if (window.claude && window.claude.use) dl = await window.claude.use('downloads'); } catch (e) { dl = null; }
+  if (dl) {
+    try { await dl.save({ filename: f.name, data: f }); }
+    catch (e) {
+      const c = e && e.code;
+      if (c === 'declined') return;
+      S.error = c === 'host_unavailable' ? 'This app cannot save files. Open the page in Chrome and try again.' : c === 'too_large' ? 'That zip is too large to save here. Turn off "Keep the original video" and pack again.' : 'The file could not be saved. Try again.';
+      render();
+    }
+    return;
+  }
   const url = URL.createObjectURL(f); const a = document.createElement('a'); a.href = url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+/* transcription: Whisper in a worker, via transformers.js. Needs internet the first time. */
+const WORKER_SRC = `
+import { pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+let asr = null, loaded = null;
+self.onmessage = async (e) => {
+  const { model, audio } = e.data;
+  try {
+    if (!asr || loaded !== model) {
+      asr = await pipeline('automatic-speech-recognition', model, { progress_callback: (p) => self.postMessage({ type: 'progress', p }) });
+      loaded = model;
+    }
+    self.postMessage({ type: 'listening' });
+    const out = await asr(audio, { chunk_length_s: 30, stride_length_s: 5, return_timestamps: true });
+    self.postMessage({ type: 'done', out });
+  } catch (err) { self.postMessage({ type: 'error', msg: String((err && err.message) || err) }); }
+};`;
+async function transcribeClip(no) {
+  const room = curRoom(); if (!room || S.busy) return;
+  const clip = room.clips.find((c) => c.no === no); if (!clip) return;
+  let worker = null, timer = null, url = null;
+  try {
+    const wav = await kvGet('a:' + room.id + ':' + no); if (!wav) throw new Error('No audio saved for this clip.');
+    const audio = wavToFloat(await wav.arrayBuffer());
+    busy('Getting the speech model (first time only)', 0);
+    url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+    worker = new Worker(url, { type: 'module' });
+    const files = {}; let t0 = 0;
+    const out = await new Promise((res, rej) => {
+      worker.onerror = (ev) => rej(new Error('The speech tool could not start. Check your connection and try again.'));
+      worker.onmessage = (ev) => {
+        const m = ev.data;
+        if (m.type === 'progress') {
+          const p = m.p; if (p && p.file && typeof p.progress === 'number') { files[p.file] = p.progress; const v = Object.values(files); busy('Getting the speech model (first time only)', v.reduce((a, b) => a + b, 0) / v.length / 100); }
+        } else if (m.type === 'listening') {
+          t0 = Date.now(); busy('Listening to the clip', 0.5);
+          timer = setInterval(() => busy('Transcribing, ' + fmtTime((Date.now() - t0) / 1000) + ' so far. Keep this page open.', 0.5), 1000);
+        } else if (m.type === 'done') res(m.out);
+        else if (m.type === 'error') rej(new Error(m.msg));
+      };
+      worker.postMessage({ model: S.settings.model, audio }, [audio.buffer]);
+    });
+    const chunks = (out && out.chunks) || [];
+    clip.segments = chunks.map((c) => ({ start: c.timestamp && c.timestamp[0] != null ? c.timestamp[0] : 0, end: c.timestamp && c.timestamp[1] != null ? c.timestamp[1] : null, text: String(c.text || '').trim() })).filter((c) => c.text);
+    clip.transcript = clip.segments.length ? clip.segments.map((c) => '[' + stamp(c.start) + '] ' + c.text).join('\n') : String((out && out.text) || '').trim();
+    if (!clip.transcript) throw new Error('No speech was found in this clip.');
+    await saveRoom(room); S.exportFile = null;
+  } catch (e) { S.error = 'Transcription did not finish: ' + (e.message || 'unknown error') + ' You can still export. The audio goes in the zip.'; }
+  finally { if (timer) clearInterval(timer); if (worker) worker.terminate(); if (url) URL.revokeObjectURL(url); S.busy = null; paintBusy(); render(); }
 }
 
 /* rooms */
@@ -278,7 +385,7 @@ async function addRoom(name) {
 }
 async function deleteRoom(id) {
   const room = S.rooms.find((r) => r.id === id); if (!room) return;
-  for (const c of room.clips) { for (const f of c.frames) await kvDel('f:' + id + ':' + c.no + ':' + f.n); await kvDel('v:' + id + ':' + c.no); }
+  for (const c of room.clips) { for (const f of c.frames) await kvDel('f:' + id + ':' + c.no + ':' + f.n); await kvDel('v:' + id + ':' + c.no); await kvDel('a:' + id + ':' + c.no); }
   for (const c of room.closeups) await kvDel('c:' + id + ':' + c.n);
   await kvDel('room:' + id); S.rooms = S.rooms.filter((r) => r.id !== id); await kvSet('rooms', S.rooms.map((x) => x.id));
   S.view = 'list'; S.roomId = null; S.exportFile = null; S.confirm = null; render();
@@ -286,7 +393,7 @@ async function deleteRoom(id) {
 async function deleteClip(no) {
   const room = curRoom(); const c = room.clips.find((x) => x.no === no); if (!c) return;
   for (const f of c.frames) await kvDel('f:' + room.id + ':' + no + ':' + f.n);
-  await kvDel('v:' + room.id + ':' + no); room.clips = room.clips.filter((x) => x.no !== no); await saveRoom(room); S.confirm = null; S.exportFile = null; render();
+  await kvDel('v:' + room.id + ':' + no); await kvDel('a:' + room.id + ':' + no); room.clips = room.clips.filter((x) => x.no !== no); await saveRoom(room); S.confirm = null; S.exportFile = null; render();
 }
 
 /* views */
@@ -295,15 +402,16 @@ function viewList() {
   const st = S.settings;
   return '<div class="top"><span class="brand">Roomwalk</span><span class="muted">Capture kit</span></div>' +
     '<h1>Rooms</h1>' +
-    '<div class="muted" style="margin-top:4px">Film each room, check the stills, then export one zip per room.</div>' +
+    '<div class="muted" style="margin-top:4px">Film each room and talk as you go. Check the stills, then export one zip per room.</div>' +
     (storageOk ? '' : '<div class="warn">This browser would not give the page storage. Rooms last only while this page stays open, so export each room before you close it.</div>') +
     (S.error ? '<div class="warn" role="alert">' + esc(S.error) + ' <button class="link" data-act="dismiss">Dismiss</button></div>' : '') +
     '<div class="card"><label for="proj">House or estate name</label><input id="proj" type="text" value="' + esc(S.project) + '" data-proj autocomplete="off"></div>' +
     '<div class="card"><h2>Add a room</h2><div class="chips">' + QUICK.map((q) => '<button class="chip" data-act="quick" data-name="' + esc(q) + '">' + esc(q) + '</button>').join('') + '</div>' +
     '<div class="hr"></div><label for="newroom">Or name your own</label><div style="display:flex;gap:8px"><input id="newroom" type="text" placeholder="Sewing room" autocomplete="off"><button class="btn small primary" data-act="addcustom" style="flex-shrink:0">Add</button></div></div>' +
     '<div class="card" style="padding-top:8px;padding-bottom:8px">' + (S.rooms.length ? S.rooms.map((r) => '<button class="row" data-act="open" data-id="' + r.id + '"><span><span class="name" style="display:block">' + esc(r.name) + '</span><span class="muted">' + counts(r) + '</span></span><span class="muted">Open</span></button>').join('') : '<p class="muted" style="padding:12px 0">No rooms yet. Add the first one above.</p>') + '</div>' +
-    '<div class="card"><h2>Settings</h2><label for="iv">A still every</label><select id="iv" data-set="interval">' + [1, 2, 3, 5].map((n) => '<option value="' + n + '"' + (st.interval === n ? ' selected' : '') + '>' + n + ' second' + (n > 1 ? 's' : '') + '</option>').join('') + '</select>' +
+    '<div class="card"><h2>Settings</h2><label for="iv">A still every</label><select id="iv" data-set="interval">' + [2, 3, 4, 5].map((n) => '<option value="' + n + '"' + (st.interval === n ? ' selected' : '') + '>' + n + ' second' + (n > 1 ? 's' : '') + '</option>').join('') + '</select>' +
     '<label class="check" style="margin-top:8px;font-weight:400"><input type="checkbox" data-set="dedupe"' + (st.dedupe ? ' checked' : '') + '><span>Skip stills that look the same as the last one</span></label>' +
+    '<label for="md" style="margin-top:8px">Speech model for transcripts</label><select id="md" data-set="model">' + [['Xenova/whisper-tiny.en', 'Fast, smaller download'], ['Xenova/whisper-base.en', 'More accurate, bigger and slower']].map((m) => '<option value="' + m[0] + '"' + (st.model === m[0] ? ' selected' : '') + '>' + m[1] + '</option>').join('') + '</select>' +
     '<label class="check" style="font-weight:400"><input type="checkbox" data-set="video"' + (st.video ? ' checked' : '') + '><span>Keep the original video in the app and the export (large)</span></label></div>' +
     '<p class="muted" style="margin-top:16px">Everything stays on this phone until you tap Share or Save.</p>';
 }
@@ -316,12 +424,14 @@ function viewRoom() {
     '<div class="stack" style="margin-top:16px"><button class="btn primary" data-act="film"' + dis + '>Film this room</button>' +
     '<button class="btn" data-act="pick"' + dis + '>Pick a video you already filmed</button>' +
     '<button class="btn" data-act="closeup"' + dis + '>Add a close-up photo</button></div>' +
-    '<div class="card"><details><summary>How to film this room</summary><ul><li>Pan slowly, about 10 to 15 seconds a wall, in good light.</li><li>Open drawers, cabinets and closets on camera.</li><li>Hold on anything with a mark, label or signature, then add a close-up photo.</li><li>Say where you are and what you see as you go. Then type or dictate it into the notes box after.</li><li>Film at 1080p. 4K only makes the files bigger.</li></ul></details></div>';
+    '<div class="card"><details><summary>How to film this room</summary><ul><li>Pan slowly, about 10 to 15 seconds a wall, in good light.</li><li>Open drawers, cabinets and closets on camera.</li><li>Hold on anything with a mark, label or signature, then add a close-up photo.</li><li>Talk as you go. Say the wall, then each item, what it is, its age or maker if you know it, and any damage. The sound is saved with the stills.</li><li>Pause on anything with a mark or label and say what you are looking at.</li><li>Film at 1080p. 4K only makes the files bigger.</li></ul></details></div>';
   r.clips.forEach((c) => {
     const fr = c.frames; const pick = fr.length <= 6 ? fr : [0, 1, 2, 3, 4, 5].map((i) => fr[Math.round(i * (fr.length - 1) / 5)]);
-    h += '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center"><div><span class="tag">CLIP ' + c.no + '</span> <span class="muted">' + fmtTime(c.duration) + ' · ' + fr.length + ' stills' + (c.hasVideo ? ' · video kept' : '') + '</span></div></div>' +
+    h += '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center"><div><span class="tag">CLIP ' + c.no + '</span> <span class="muted">' + fmtTime(c.duration) + ' · ' + fr.length + ' stills' + (c.hasAudio ? ' · audio ' + fmtSize(c.audioSize) : ' · no audio') + (c.hasVideo ? ' · video kept' : '') + '</span></div></div>' +
+      (c.hasAudio && c.audioPeak < 0.02 ? '<div class="warn">The sound in this clip is almost silent. Check that nothing covered the microphone.</div>' : '') +
       '<div class="thumbs" style="margin-top:12px">' + pick.map((f) => '<img alt="Still at ' + f.t + ' seconds" data-k="f:' + r.id + ':' + c.no + ':' + f.n + '">').join('') + '</div>' +
-      '<label for="n' + c.no + '" style="margin-top:12px">Notes, in walking order</label><textarea id="n' + c.no + '" data-note="' + c.no + '" placeholder="North wall. China cabinet: top shelf cups and saucers, second shelf bells, third shelf large bowls.">' + esc(c.notes) + '</textarea>' +
+      (c.hasAudio ? (c.transcript ? '<label for="t' + c.no + '" style="margin-top:12px">Transcript (fix names and prices here)</label><textarea id="t' + c.no + '" data-trans="' + c.no + '" style="min-height:160px">' + esc(c.transcript) + '</textarea><button class="link" data-act="transcribe" data-no="' + c.no + '">Transcribe again</button>' : '<div style="margin-top:12px"><button class="btn" data-act="transcribe" data-no="' + c.no + '"' + dis + '>Transcribe on this phone</button><p class="muted" style="margin-top:8px">Needs internet the first time to get the speech model. You can skip this. The audio goes in the export either way.</p></div>') : '') +
+      '<label for="n' + c.no + '" style="margin-top:12px">Extra notes (optional)</label><textarea id="n' + c.no + '" data-note="' + c.no + '" style="min-height:72px" placeholder="Anything you did not say out loud, such as a price you were quoted.">' + esc(c.notes) + '</textarea>' +
       '<div style="margin-top:8px">' + (S.confirm === 'clip' + c.no ? '<button class="btn small danger" data-act="delclip" data-no="' + c.no + '">Tap again to delete clip</button>' : '<button class="link" data-act="askclip" data-no="' + c.no + '">Delete this clip</button>') + '</div></div>';
   });
   if (r.closeups.length) {
@@ -330,9 +440,9 @@ function viewRoom() {
   const ready = S.exportFile && S.exportFor === r.id;
   h += '<div class="card"><h2>Export</h2>';
   if (ready) {
-    h += '<p>' + esc(S.exportFile.name) + '</p><p class="muted">' + fmtSize(S.exportFile.size) + '</p><div class="stack" style="margin-top:12px"><button class="btn primary" data-act="share">Share (choose Google Drive)</button><button class="btn" data-act="save">Save to phone</button></div>';
+    h += '<p>' + esc(S.exportFile.name) + '</p><p class="muted">' + fmtSize(S.exportFile.size) + '</p><div class="stack" style="margin-top:12px"><button class="btn primary" data-act="share">Share (choose Google Drive)</button><button class="btn" data-act="save">Save to phone</button></div>' + (S.shareMsg ? '<div class="' + (S.shareMsg.kind === 'warn' ? 'warn' : 'note') + '" role="status">' + esc(S.shareMsg.text) + '</div>' : '');
   } else {
-    h += '<p class="muted">Packs the stills, close-ups and notes into one zip.</p><div style="margin-top:12px"><button class="btn primary" data-act="pack"' + (r.clips.length || r.closeups.length ? dis : ' disabled') + '>Pack this room</button></div>';
+    h += '<p class="muted">Packs the stills, narration audio, close-ups and notes into one zip.</p><div style="margin-top:12px"><button class="btn primary" data-act="pack"' + (r.clips.length || r.closeups.length ? dis : ' disabled') + '>Pack this room</button></div>';
   }
   h += '</div><div style="margin-top:24px">' + (S.confirm === 'room' ? '<button class="btn danger" data-act="delroom">Tap again to delete this room</button>' : '<button class="link" data-act="askroom">Delete this room</button>') + '</div>';
   return h;
@@ -349,7 +459,7 @@ document.addEventListener('click', (e) => {
   const a = el.dataset.act;
   if (a === 'quick') addRoom(el.dataset.name);
   else if (a === 'addcustom') { const i = document.getElementById('newroom'); addRoom(i.value); }
-  else if (a === 'open') { S.view = 'room'; S.roomId = el.dataset.id; S.error = null; S.confirm = null; render(); window.scrollTo(0, 0); }
+  else if (a === 'open') { S.view = 'room'; S.roomId = el.dataset.id; S.error = null; S.shareMsg = null; S.confirm = null; render(); window.scrollTo(0, 0); }
   else if (a === 'back') { S.view = 'list'; S.roomId = null; S.error = null; S.confirm = null; render(); }
   else if (a === 'dismiss') { S.error = null; render(); }
   else if (a === 'film') document.getElementById('inFilm').click();
@@ -358,6 +468,7 @@ document.addEventListener('click', (e) => {
   else if (a === 'pack') buildExport();
   else if (a === 'share') shareExport();
   else if (a === 'save') downloadExport();
+  else if (a === 'transcribe') transcribeClip(Number(el.dataset.no));
   else if (a === 'askclip') { S.confirm = 'clip' + el.dataset.no; render(); }
   else if (a === 'delclip') deleteClip(Number(el.dataset.no));
   else if (a === 'askroom') { S.confirm = 'room'; render(); }
@@ -366,6 +477,7 @@ document.addEventListener('click', (e) => {
 document.addEventListener('input', (e) => {
   const t = e.target; const room = curRoom();
   if (t.dataset.note && room) { const c = room.clips.find((x) => x.no === Number(t.dataset.note)); if (c) { c.notes = t.value; S.exportFile = null; clearTimeout(saveTimer); saveTimer = setTimeout(() => saveRoom(room), 500); } }
+  else if (t.dataset.trans && room) { const c = room.clips.find((x) => x.no === Number(t.dataset.trans)); if (c) { c.transcript = t.value; S.exportFile = null; clearTimeout(saveTimer); saveTimer = setTimeout(() => saveRoom(room), 500); } }
   else if (t.dataset.cap && room) { const c = room.closeups.find((x) => x.n === Number(t.dataset.cap)); if (c) { c.caption = t.value; S.exportFile = null; clearTimeout(saveTimer); saveTimer = setTimeout(() => saveRoom(room), 500); } }
   else if (t.dataset.proj !== undefined) { S.project = t.value || 'House'; lsSet('roomwalk.project', S.project); }
 });
@@ -374,6 +486,7 @@ document.addEventListener('change', (e) => {
   if (t.dataset.set === 'interval') S.settings.interval = Number(t.value);
   else if (t.dataset.set === 'dedupe') S.settings.dedupe = t.checked;
   else if (t.dataset.set === 'video') S.settings.video = t.checked;
+  else if (t.dataset.set === 'model') S.settings.model = t.value;
   else return;
   lsSet('roomwalk.settings', S.settings);
 });
